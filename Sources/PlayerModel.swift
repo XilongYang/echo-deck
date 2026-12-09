@@ -6,7 +6,7 @@ import UIKit
 @MainActor
 @Observable
 final class PlayerModel {
-    var title = "未选择音频"
+    var title = "No audio"
     var duration: TimeInterval = 0
     var currentTime: TimeInterval = 0
     static let secondsPerRev = 1.8
@@ -117,7 +117,7 @@ final class PlayerModel {
 
     func loadAudio(from url: URL) {
         guard !isRecording else {
-            errorMessage = "请先停止录音，再打开文件"
+            errorMessage = "Stop recording before opening a file"
             return
         }
         let access = url.startAccessingSecurityScopedResource()
@@ -139,7 +139,7 @@ final class PlayerModel {
                 pcmFormat: file.processingFormat,
                 frameCapacity: AVAudioFrameCount(file.length)
             ) else {
-                errorMessage = "无法分配音频缓冲区"
+                errorMessage = "Couldn't allocate the audio buffer"
                 return
             }
             try file.read(into: buf)
@@ -175,19 +175,19 @@ final class PlayerModel {
             startTimer()
             updateNowPlaying()
         } catch {
-            errorMessage = "音频加载失败：\(error.localizedDescription)"
+            errorMessage = "Couldn't load the audio: \(error.localizedDescription)"
         }
     }
 
     func loadSubtitle(from url: URL) {
         guard hasOriginal else {
-            errorMessage = "请先打开音频文件，再打开字幕"
+            errorMessage = "Open an audio file before opening subtitles"
             return
         }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else {
-            errorMessage = "字幕读取失败"
+            errorMessage = "Couldn't read the subtitle file"
             return
         }
         var raw: String?
@@ -195,12 +195,12 @@ final class PlayerModel {
             if let s = String(data: data, encoding: e) { raw = s; break }
         }
         guard let raw else {
-            errorMessage = "字幕编码无法识别"
+            errorMessage = "Unrecognized subtitle encoding"
             return
         }
         let parsed = SubtitleParser.parse(raw, ext: url.pathExtension)
         if parsed.isEmpty {
-            errorMessage = "没有解析到任何字幕（支持 SRT / LRC）"
+            errorMessage = "No subtitles found (SRT / LRC supported)"
         }
         cues = parsed
     }
@@ -325,7 +325,7 @@ final class PlayerModel {
                 if granted {
                     self.beginRecording()
                 } else {
-                    self.errorMessage = "没有麦克风权限，请到「设置 → 隐私与安全性 → 麦克风」里允许 Echo Deck"
+                    self.errorMessage = "Microphone access is off. Allow Echo Deck in Settings › Privacy & Security › Microphone."
                 }
             }
         }
@@ -339,7 +339,7 @@ final class PlayerModel {
             try configureSession()
             try ensureEngineRunning()
         } catch {
-            errorMessage = "无法开始录音：\(error.localizedDescription)"
+            errorMessage = "Couldn't start recording: \(error.localizedDescription)"
             return
         }
         // Original position P: 0 with no original; with the recording selected, where the original was frozen
@@ -356,7 +356,7 @@ final class PlayerModel {
         do {
             try mic.start(maxSeconds: Self.maxRecordingSeconds)
         } catch {
-            errorMessage = "无法开始录音：\(error.localizedDescription)"
+            errorMessage = "Couldn't start recording: \(error.localizedDescription)"
             return
         }
         setupLivePlayback()
@@ -646,7 +646,7 @@ final class PlayerModel {
     private func updateNowPlaying() {
         guard hasAudio else { return }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-            MPMediaItemPropertyTitle: hasOriginal ? title : "录音",
+            MPMediaItemPropertyTitle: hasOriginal ? title : "Recording",
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(rate) : 0.0,

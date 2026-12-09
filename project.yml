@@ -24,9 +24,10 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         UIFileSharingEnabled: true
-        NSMicrophoneUsageDescription: 用于录制你的跟读，录音只保存在内存里，不会写入磁盘或上传。
+        NSMicrophoneUsageDescription: Records your voice for shadowing practice. Recordings are kept in memory only and are never saved to disk or uploaded.
         LSSupportsOpeningDocumentsInPlace: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: site.xilong.apple.echodeck
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"

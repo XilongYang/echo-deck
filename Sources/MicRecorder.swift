@@ -26,7 +26,7 @@ final class MicRecorder: @unchecked Sendable {
         let fmt = input.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
             throw NSError(domain: "MicRecorder", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "麦克风不可用"])
+                          userInfo: [NSLocalizedDescriptionKey: "Microphone unavailable"])
         }
         try prepare(sampleRate: fmt.sampleRate, maxSeconds: maxSeconds)
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in
@@ -45,7 +45,7 @@ final class MicRecorder: @unchecked Sendable {
               let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(capacity)),
               let ch = buf.floatChannelData?[0] else {
             throw NSError(domain: "MicRecorder", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "内存不足"])
+                          userInfo: [NSLocalizedDescriptionKey: "Out of memory"])
         }
         buf.frameLength = AVAudioFrameCount(capacity)
         memset(ch, 0, capacity * MemoryLayout<Float>.stride)

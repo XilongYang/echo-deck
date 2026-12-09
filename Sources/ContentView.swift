@@ -26,13 +26,13 @@ struct ContentView: View {
             open(urls)
         }
         .alert(
-            "出错了",
+            "Error",
             isPresented: Binding(
                 get: { model.errorMessage != nil },
                 set: { if !$0 { model.errorMessage = nil } }
             )
         ) {
-            Button("好") { model.errorMessage = nil }
+            Button("OK") { model.errorMessage = nil }
         } message: {
             Text(model.errorMessage ?? "")
         }
@@ -54,7 +54,7 @@ struct ContentView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 if model.cues.isEmpty {
-                    Text(model.hasOriginal ? "再按左下灰色圆钮打开字幕（.srt / .lrc）" : "按左下灰色圆钮打开音频文件")
+                    Text(model.hasOriginal ? "Open subtitles (.srt / .lrc) with the grey button" : "Open an audio file with the grey button")
                         .foregroundStyle(Color.white.opacity(0.4))
                         .padding(.top, 40)
                 }

@@ -121,7 +121,7 @@ struct PanelView: View {
             }
         )
         .frame(width: 720, height: 1050)
-        .accessibilityLabel("左侧：上半区按住快退、下半区按住快进（5 倍速）")
+        .accessibilityLabel("Left side: hold the upper half to rewind, the lower half to fast-forward (5x)")
     }
 
     // MARK: A-B loop (the two lights at the top + trigger zone)
@@ -146,7 +146,7 @@ struct PanelView: View {
             onEnded: { }
         )
         .frame(width: 720, height: 1050)
-        .accessibilityLabel("A-B 循环：无点 → 记 A → 记 B → 清除")
+        .accessibilityLabel("A-B loop: none → set A → set B → clear")
     }
 
     // MARK: Right-hand S trigger zone
@@ -165,7 +165,7 @@ struct PanelView: View {
             onEnded: { }
         )
         .frame(width: 720, height: 1050)
-        .accessibilityLabel("右上半区：切换录音 / 原声（S）")
+        .accessibilityLabel("Upper right: switch between recording and original (S)")
     }
 
     // MARK: OLED display
@@ -270,7 +270,7 @@ struct PanelView: View {
                 .contentShape(Circle())
                 .gesture(scrubGesture)
                 .place(CGRect(center: platterCenter, size: platterSize))
-                .accessibilityLabel("转盘")
+                .accessibilityLabel("Platter")
 
             Button { model.togglePlay() } label: {
                 Circle().fill(Color.clear).contentShape(Circle())
@@ -341,15 +341,15 @@ struct PanelView: View {
 
     private var smallControls: some View {
         ZStack(alignment: .topLeading) {
-            roundKey("plus", at: CGPoint(x: 625, y: 602), label: "加速") { stepRate(+1) }
-            roundKey("minus", at: CGPoint(x: 573, y: 653), label: "减速") { stepRate(-1) }
+            roundKey("plus", at: CGPoint(x: 625, y: 602), label: "Speed up") { stepRate(+1) }
+            roundKey("minus", at: CGPoint(x: 573, y: 653), label: "Slow down") { stepRate(-1) }
 
             Button { openFile() } label: {
                 Circle().fill(Color(white: 0.34))
             }
             .buttonStyle(.plain)
             .place(CGRect(center: CGPoint(x: 175, y: 643), size: 46))
-            .accessibilityLabel("打开文件")
+            .accessibilityLabel("Open file")
         }
     }
 
@@ -381,7 +381,7 @@ struct PanelView: View {
         ZStack(alignment: .topLeading) {
             key(CGRect(x: 105, y: 700, width: 135, height: 193),
                 shape: UnevenRoundedRectangle(bottomLeadingRadius: 24),
-                label: model.isRecording ? "停止录音" : "录音",
+                label: model.isRecording ? "Stop recording" : "Record",
                 action: { model.toggleRecording() }) {
                 Circle()
                     .fill(model.isRecording ? Color.orange : Color.white.opacity(0.92))
@@ -397,7 +397,7 @@ struct PanelView: View {
             }
             .disabled(!model.hasAudio)
             key(CGRect(x: 387, y: 700, width: 135, height: 193),
-                shape: Rectangle(), label: "停止",
+                shape: Rectangle(), label: "Stop",
                 action: { model.stop() }) {
                 Rectangle().fill(.white.opacity(0.92)).frame(width: 19, height: 19)
             }
@@ -442,7 +442,7 @@ struct PanelView: View {
         }
         .frame(width: 720, height: 1050)
         .allowsHitTesting(false)
-        .accessibilityLabel("左右声道电平")
+        .accessibilityLabel("Left and right channel level")
     }
 
     // MARK: Utilities
