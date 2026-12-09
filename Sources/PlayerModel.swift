@@ -21,6 +21,7 @@ final class PlayerModel {
     var levelL: Float = 0
     var levelR: Float = 0
     var cues: [Cue] = []
+    var loopCueID: Int?
     var errorMessage: String?
 
     /// A-B loop state: off → A set → B set (loop active)
@@ -30,6 +31,13 @@ final class PlayerModel {
     @ObservationIgnored private var loopB: TimeInterval?
     @ObservationIgnored private var lastWraps: UInt64 = 0
     @ObservationIgnored private var seekAtLimit = false
+    @ObservationIgnored private var fastSeekPressTime: CFTimeInterval = 0
+    @ObservationIgnored private var fastSeekPressPos: TimeInterval = 0
+    @ObservationIgnored private var restored = false
+    @ObservationIgnored private var tickCount = 0
+    @ObservationIgnored private var savedAudioName: String?
+    @ObservationIgnored private var savedSubtitleRaw: String?
+    @ObservationIgnored private var savedSubtitleExt: String?
     @ObservationIgnored private let haptic = UIImpactFeedbackGenerator(style: .rigid)
 
     var lowerBound: TimeInterval {
@@ -174,6 +182,10 @@ final class PlayerModel {
             clearLoop()
             startTimer()
             updateNowPlaying()
+            savedAudioName = dest.lastPathComponent
+            savedSubtitleRaw = nil
+            savedSubtitleExt = nil
+            persist()
         } catch {
             errorMessage = "Couldn't load the audio: \(error.localizedDescription)"
         }
@@ -198,11 +210,115 @@ final class PlayerModel {
             errorMessage = "Unrecognized subtitle encoding"
             return
         }
-        let parsed = SubtitleParser.parse(raw, ext: url.pathExtension)
+        applySubtitle(raw, ext: url.pathExtension)
+    }
+
+    private func applySubtitle(_ raw: String, ext: String) {
+        // Sort and renumber: sentence jumps rely on order
+        let parsed = SubtitleParser.parse(raw, ext: ext)
+            .sorted { $0.start < $1.start }
+            .enumerated().map { Cue(id: $0.offset, start: $0.element.start, end: $0.element.end, text: $0.element.text) }
         if parsed.isEmpty {
             errorMessage = "No subtitles found (SRT / LRC supported)"
         }
         cues = parsed
+        loopCueID = nil
+        savedSubtitleRaw = parsed.isEmpty ? nil : raw
+        savedSubtitleExt = parsed.isEmpty ? nil : ext
+        persist()
+    }
+
+    // MARK: Jump by sentence / loop
+
+    /// Previous / next sentence; previous restarts the current one after 1 s. Moves an active sentence loop along.
+    func jumpCue(_ delta: Int) {
+        guard hasOriginal, source == .original, !isRecording, !cues.isEmpty else { return }
+        let t = currentTime
+        let cur = cues.lastIndex(where: { $0.start <= t + 0.05 })
+        let idx: Int
+        if delta > 0 {
+            idx = (cur ?? -1) + 1
+            if idx >= cues.count { hitLimit(); return }
+        } else if let c = cur {
+            idx = (t - cues[c].start > 1.0) ? c : max(0, c - 1)
+        } else {
+            idx = 0
+        }
+        if loopCueID != nil {
+            setSentenceLoop(cues[idx])
+        } else {
+            seek(to: cues[idx].start)
+        }
+    }
+
+    func toggleCueLoop(_ cue: Cue) {
+        guard hasOriginal, source == .original, !isRecording else { return }
+        if loopCueID == cue.id {
+            clearLoop()
+        } else {
+            setSentenceLoop(cue)
+            if !isPlaying { togglePlay() }
+        }
+    }
+
+    private func setSentenceLoop(_ cue: Cue) {
+        loopA = cue.start
+        loopB = min(max(cue.end, cue.start + 0.3), duration)
+        abState = .ab
+        loopCueID = cue.id
+        applyLoop()
+        seek(to: cue.start)
+    }
+
+    // MARK: State memory
+
+    private static let stateKey = "session.v1"
+
+    private struct Saved: Codable {
+        var audio: String
+        var subtitle: String?
+        var subtitleExt: String?
+        var position: Double
+        var loopA: Double?
+        var loopB: Double?
+        var rate: Float
+    }
+
+    func persist() {
+        guard hasOriginal, let name = savedAudioName else { return }
+        let s = Saved(audio: name, subtitle: savedSubtitleRaw, subtitleExt: savedSubtitleExt,
+                      position: originalDeck.snapshot().pos / originalDeck.sampleRate,
+                      loopA: loopA, loopB: loopB, rate: rate)
+        if let d = try? JSONEncoder().encode(s) {
+            UserDefaults.standard.set(d, forKey: Self.stateKey)
+        }
+    }
+
+    func restoreSession() {
+        guard !restored else { return }
+        restored = true
+        guard let d = UserDefaults.standard.data(forKey: Self.stateKey),
+              let s = try? JSONDecoder().decode(Saved.self, from: d) else { return }
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let url = docs.appendingPathComponent(s.audio)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        loadAudio(from: url)
+        guard hasOriginal else { errorMessage = nil; return }
+        setRate(s.rate)
+        if let raw = s.subtitle { applySubtitle(raw, ext: s.subtitleExt ?? "srt") }
+        if let a = s.loopA {
+            loopA = a
+            loopB = s.loopB
+            abState = s.loopB != nil ? .ab : .a
+            if let b = s.loopB {
+                loopCueID = cues.first(where: { abs($0.start - a) < 0.01 && abs(min($0.end, duration) - b) < 0.35 })?.id
+            }
+            applyLoop()
+        }
+        var p = s.position
+        if p >= duration - 0.5 { p = loopA ?? 0 }
+        seek(to: p)
+        persist()
     }
 
     // MARK: A-B loop
@@ -228,6 +344,7 @@ final class PlayerModel {
         loopA = nil
         loopB = nil
         abState = .off
+        loopCueID = nil
         applyLoop()
     }
 
@@ -437,7 +554,7 @@ final class PlayerModel {
     }
 
     private func activate(_ s: Source, seekTo: TimeInterval?, play: Bool) {
-        endFastSeek()
+        endFastSeek(allowJump: false)
         if isScrubbing { endScrub() }
         deck.setPlaying(false)
         if let old = activeNode { engine.disconnectNodeOutput(old) }
@@ -462,6 +579,8 @@ final class PlayerModel {
         guard canControl, !isScrubbing else { return }
         let v = Double(d) * Self.fastSeekSpeed
         seekAtLimit = false
+        fastSeekPressTime = CACurrentMediaTime()
+        fastSeekPressPos = currentTime
         beginScrub(initialVelocity: v)
         seekPos = currentTime
         seekDir = d
@@ -472,12 +591,19 @@ final class PlayerModel {
         }
     }
 
-    func endFastSeek() {
+    /// A tap (< 0.2 s) with subtitles undoes the slight seek and jumps by sentence instead.
+    func endFastSeek(allowJump: Bool = true) {
         guard seekDir != 0 else { return }
+        let dir = seekDir
         seekTimer?.invalidate()
         seekTimer = nil
         seekDir = 0
         endScrub()
+        if allowJump, !cues.isEmpty, source == .original, !isRecording,
+           CACurrentMediaTime() - fastSeekPressTime < 0.2 {
+            seek(to: fastSeekPressPos)
+            jumpCue(dir)
+        }
     }
 
     private func seekTick() {
@@ -558,6 +684,8 @@ final class PlayerModel {
     }
 
     private func tick() {
+        tickCount &+= 1
+        if tickCount % 60 == 0 { persist() }
         if isRecording {
             // Recording: time follows the wall clock (mic blocks are too coarse to drive the display); while scratching, the hand.
             if !isScrubbing {
@@ -633,6 +761,14 @@ final class PlayerModel {
         c.skipForwardCommand.preferredIntervals = [5]
         c.skipForwardCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.skip(5) }
+            return .success
+        }
+        c.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.jumpCue(1) }
+            return .success
+        }
+        c.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.jumpCue(-1) }
             return .success
         }
         c.changePlaybackPositionCommand.addTarget { [weak self] event in

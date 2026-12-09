@@ -7,7 +7,7 @@ SwiftUI listening-practice / shadowing app for iOS 17+, styled after a hardware 
 | Where | What |
 |---|---|
 | Platter | Drag to scratch; tap the center hole to play / pause |
-| Left half | Hold the upper / lower part to rewind / fast-forward (5x) |
+| Left half | Hold the upper / lower part to rewind / fast-forward (5x); tap to jump a sentence |
 | Top lights | Tap to cycle the A-B loop: set A, set B, clear |
 | `S` (upper right) | Switch original / recording |
 | Grey button | Tap to open audio or `.srt` / `.lrc` |
@@ -17,7 +17,8 @@ SwiftUI listening-practice / shadowing app for iOS 17+, styled after a hardware 
 ## Notes
 
 - Recording stays in memory only: one take, 5 minutes max. Moving the platter while recording leaves a gap going forward and overwrites going back.
-- Import SRT / LRC subtitles; tap a sentence to jump.
+- Tap a subtitle to jump, long-press to loop it.
+- The last file, position, loop and speed are restored on launch.
 
 ## Build
 

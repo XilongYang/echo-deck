@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @State private var model = PlayerModel()
     @State private var showImporter = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         VStack(spacing: 8) {
@@ -17,6 +18,10 @@ struct ContentView: View {
         }
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .onAppear { model.restoreSession() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { model.persist() }
+        }
         .fileImporter(
             isPresented: $showImporter,
             allowedContentTypes: [.audio, .data],
@@ -61,15 +66,21 @@ struct ContentView: View {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(model.cues) { cue in
                         let active = cue.id == model.currentCueID
+                        let looping = cue.id == model.loopCueID
                         Text(cue.text)
                             .font(.body)
                             .foregroundStyle(active ? Color.white : Color.white.opacity(0.35))
                             .padding(.vertical, 2)
+                            .padding(.leading, 12)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .overlay(alignment: .leading) {
+                                if looping { Capsule().fill(Color.orange).frame(width: 3) }
+                            }
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 if model.source == .original && !model.isRecording { model.seek(to: cue.start) }
                             }
+                            .onLongPressGesture(minimumDuration: 0.4) { model.toggleCueLoop(cue) }
                             .id(cue.id)
                     }
                 }
