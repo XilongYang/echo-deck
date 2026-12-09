@@ -1,6 +1,7 @@
 import AVFoundation
 import MediaPlayer
 import Observation
+import UIKit
 
 @MainActor
 @Observable
@@ -8,6 +9,9 @@ final class PlayerModel {
     var title = "未选择音频"
     var duration: TimeInterval = 0
     var currentTime: TimeInterval = 0
+    static let secondsPerRev = 1.8
+    /// Platter angle (degrees), accumulated only from position *changes*: it turns when the position is rotated to (play, scratch, seek, record head) and stays put on jumps.
+    var platterAngle: Double = 0
     var isPlaying = false
     var isScrubbing = false
     var hasOriginal = false
@@ -18,6 +22,22 @@ final class PlayerModel {
     var levelR: Float = 0
     var cues: [Cue] = []
     var errorMessage: String?
+
+    /// A-B loop state: off → A set → B set (loop active)
+    enum ABState { case off, a, ab }
+    var abState: ABState = .off
+    @ObservationIgnored private var loopA: TimeInterval?
+    @ObservationIgnored private var loopB: TimeInterval?
+    @ObservationIgnored private var lastWraps: UInt64 = 0
+    @ObservationIgnored private var seekAtLimit = false
+    @ObservationIgnored private let haptic = UIImpactFeedbackGenerator(style: .rigid)
+
+    var lowerBound: TimeInterval {
+        (source == .original && !isRecording) ? (loopA ?? 0) : 0
+    }
+    var upperBound: TimeInterval {
+        (source == .original && !isRecording) ? (loopB ?? duration) : duration
+    }
 
     enum Source { case original, recording }
     var source: Source = .original
@@ -48,6 +68,7 @@ final class PlayerModel {
     @ObservationIgnored private var graphReady = false
     @ObservationIgnored private var routedDirect: Bool?
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var platterRefTime: TimeInterval = 0
     @ObservationIgnored private var seekDir = 0
     @ObservationIgnored private var seekPos: TimeInterval = 0
     @ObservationIgnored private var seekTimer: Timer?
@@ -145,10 +166,12 @@ final class PlayerModel {
             title = url.deletingPathExtension().lastPathComponent
             duration = Double(deck.length) / deck.sampleRate
             currentTime = 0
+            rebasePlatter()
             isPlaying = false
             isScrubbing = false
             cues = []
             hasOriginal = true
+            clearLoop()
             startTimer()
             updateNowPlaying()
         } catch {
@@ -182,6 +205,53 @@ final class PlayerModel {
         cues = parsed
     }
 
+    // MARK: A-B loop
+
+    func toggleABLoop() {
+        guard hasOriginal, source == .original, !isRecording else { return }
+        switch abState {
+        case .off:
+            loopA = currentTime
+            abState = .a
+        case .a:
+            guard let a = loopA, currentTime - a >= 0.1 else { return }
+            loopB = currentTime
+            abState = .ab
+        case .ab:
+            clearLoop()
+            return
+        }
+        applyLoop()
+    }
+
+    private func clearLoop() {
+        loopA = nil
+        loopB = nil
+        abState = .off
+        applyLoop()
+    }
+
+    private func applyLoop() {
+        let sr = originalDeck.sampleRate
+        originalDeck.setLimits(lo: (loopA ?? 0) * sr, hi: loopB.map { $0 * sr } ?? .infinity)
+        originalDeck.setLoop(a: loopA.map { $0 * sr }, b: loopB.map { $0 * sr })
+    }
+
+    func hitLimit() {
+        haptic.impactOccurred()
+    }
+
+    // MARK: Platter angle
+
+    private func advancePlatter() {
+        let dt = currentTime - platterRefTime
+        platterRefTime = currentTime
+        guard dt != 0 else { return }
+        platterAngle = (platterAngle + dt / Self.secondsPerRev * 360).truncatingRemainder(dividingBy: 360)
+    }
+
+    private func rebasePlatter() { platterRefTime = currentTime }
+
     // MARK: Playback control
 
     func togglePlay() {
@@ -189,14 +259,17 @@ final class PlayerModel {
         let playing = deck.snapshot().playing
         deck.setPlaying(!playing)
         isPlaying = !playing
+        currentTime = deck.snapshot().pos / deck.sampleRate     // Replaying from the end restarts at 0; the platter doesn't follow the jump
+        rebasePlatter()
         updateNowPlaying()
     }
 
     func seek(to time: TimeInterval) {
         guard hasAudio, !isRecording else { return }
-        let t = min(max(0, time), duration)
+        let t = min(max(lowerBound, time), upperBound)
         deck.seek(frames: t * deck.sampleRate)
         currentTime = t
+        rebasePlatter()
         updateNowPlaying()
     }
 
@@ -293,6 +366,7 @@ final class PlayerModel {
         isPlaying = false
         duration = Self.maxRecordingSeconds
         currentTime = 0
+        rebasePlatter()
         startTimer()
         updateNowPlaying()
     }
@@ -348,6 +422,7 @@ final class PlayerModel {
         let d = deck
         duration = Double(d.length) / d.sampleRate
         currentTime = d.snapshot().pos / d.sampleRate
+        rebasePlatter()
     }
 
     func toggleSource() {
@@ -368,9 +443,10 @@ final class PlayerModel {
         routedDirect = nil
         applyRoute()
         let d = deck
-        if let t = seekTo { d.seek(frames: min(max(t, 0), Double(d.length) / d.sampleRate) * d.sampleRate) }
         duration = Double(d.length) / d.sampleRate
+        if let t = seekTo { d.seek(frames: min(max(t, lowerBound), upperBound) * d.sampleRate) }
         currentTime = d.snapshot().pos / d.sampleRate
+        rebasePlatter()
         if play { d.setPlaying(true) }
         isPlaying = play
         updateNowPlaying()
@@ -383,6 +459,7 @@ final class PlayerModel {
     func beginFastSeek(direction d: Int) {
         guard canControl, !isScrubbing else { return }
         let v = Double(d) * Self.fastSeekSpeed
+        seekAtLimit = false
         beginScrub(initialVelocity: v)
         seekPos = currentTime
         seekDir = d
@@ -407,7 +484,13 @@ final class PlayerModel {
         let dt = now - lastSeekTick
         lastSeekTick = now
         let v = Double(seekDir) * Self.fastSeekSpeed
-        seekPos = min(max(seekPos + v * dt, 0), duration)
+        let raw = seekPos + v * dt
+        seekPos = min(max(raw, lowerBound), upperBound)
+        if raw != seekPos {
+            if !seekAtLimit { seekAtLimit = true; hitLimit() }
+        } else {
+            seekAtLimit = false
+        }
         scrub(to: seekPos, velocity: v)
     }
 
@@ -430,14 +513,18 @@ final class PlayerModel {
 
     func scrub(to time: TimeInterval, velocity: Double) {
         guard isScrubbing else { return }
-        let t = min(max(0, time), duration)
+        let lo = lowerBound, hi = upperBound
+        let t = min(max(lo, time), hi)
         currentTime = t
+        advancePlatter()
+        // Pinned at a limit while still pushed outward: zero the velocity so audio doesn't extrapolate past it
+        let v = ((t >= hi && velocity > 0) || (t <= lo && velocity < 0)) ? 0 : velocity
         if isRecording {
             recordHead = t
-            liveDeck.setScratch(frames: t * liveDeck.sampleRate, velocity: velocity * liveDeck.sampleRate)
+            liveDeck.setScratch(frames: t * liveDeck.sampleRate, velocity: v * liveDeck.sampleRate)
             return
         }
-        deck.setScratch(frames: t * deck.sampleRate, velocity: velocity * deck.sampleRate)
+        deck.setScratch(frames: t * deck.sampleRate, velocity: v * deck.sampleRate)
     }
 
     func endScrub() {
@@ -454,6 +541,8 @@ final class PlayerModel {
         deck.endScratch()
         timePitch.rate = rate
         applyRoute()
+        currentTime = deck.snapshot().pos / deck.sampleRate     // Playback lags the finger slightly: that small rebound doesn't drive the platter
+        rebasePlatter()
         updateNowPlaying()
     }
 
@@ -472,6 +561,7 @@ final class PlayerModel {
             if !isScrubbing {
                 recordHead = recordAnchorHead + (CACurrentMediaTime() - recordAnchorTime)
                 currentTime = recordHead
+                advancePlatter()
             }
             let rms = mic.takeLevel()
             if isScrubbing {
@@ -487,7 +577,15 @@ final class PlayerModel {
         }
         guard hasAudio else { return }
         let s = deck.snapshot()
-        if !isScrubbing { currentTime = s.pos / deck.sampleRate }
+        if !isScrubbing {
+            currentTime = s.pos / deck.sampleRate
+            if s.wraps != lastWraps {
+                lastWraps = s.wraps
+                rebasePlatter()
+            } else {
+                advancePlatter()
+            }
+        }
         if isPlaying != s.playing {
             isPlaying = s.playing
             updateNowPlaying()

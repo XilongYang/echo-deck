@@ -8,7 +8,7 @@ struct PanelView: View {
     static let canvas = CGRect(x: 105, y: 82, width: 563, height: 811)
 
     private static let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
-    private let secondsPerRev = 1.8
+    private let secondsPerRev = PlayerModel.secondsPerRev
     private let deadRadius: CGFloat = 80
     private let platterCenter = CGPoint(x: 387, y: 408)
     private let platterSize: CGFloat = 520
@@ -18,6 +18,7 @@ struct PanelView: View {
     @State private var lastTime = Date()
     @State private var velEst: Double = 0
     @State private var seekDirection = 0
+    @State private var scrubAtLimit = false
 
     var body: some View {
         GeometryReader { geo in
@@ -44,6 +45,7 @@ struct PanelView: View {
         meter
         seekZone
         switchZone
+        abZone
     }
 
     private let bodyColor = Color(red: 0.055, green: 0.055, blue: 0.058)
@@ -60,8 +62,8 @@ struct PanelView: View {
 
     private var label: some View {
         ZStack(alignment: .topLeading) {
-            Circle().fill(Color(white: 0.35)).place(CGRect(x: 293, y: 128, width: 6, height: 6))
-            Circle().fill(Color(white: 0.22)).place(CGRect(x: 384, y: 128, width: 4, height: 4))
+            abLight(lit: model.abState == .a).place(CGRect(x: 293, y: 128, width: 6, height: 6))
+            abLight(lit: model.abState == .ab).place(CGRect(x: 383, y: 128, width: 6, height: 6))
 
         }
     }
@@ -120,6 +122,31 @@ struct PanelView: View {
         )
         .frame(width: 720, height: 1050)
         .accessibilityLabel("左侧：上半区按住快退、下半区按住快进（5 倍速）")
+    }
+
+    // MARK: A-B loop (the two lights at the top + trigger zone)
+
+    private func abLight(lit: Bool) -> some View {
+        Circle()
+            .fill(lit ? Color.orange : Color(white: 0.35))
+            .shadow(color: lit ? Color.orange.opacity(0.9) : .clear, radius: lit ? 4 : 0)
+    }
+
+    private static let abZoneRect = CGRect(x: 212, y: 82, width: 561 - 212, height: 408 - 82)
+
+    private static func isABZone(_ p: CGPoint) -> Bool {
+        guard abZoneRect.contains(p) else { return false }
+        return hypot(p.x - platterCenter.x, p.y - platterCenter.y) > platterRadius
+    }
+
+    private var abZone: some View {
+        SeekTouchZone(
+            direction: { model.hasOriginal && Self.isABZone($0) ? 1 : 0 },
+            onBegan: { _ in model.toggleABLoop() },
+            onEnded: { }
+        )
+        .frame(width: 720, height: 1050)
+        .accessibilityLabel("A-B 循环：无点 → 记 A → 记 B → 清除")
     }
 
     // MARK: Right-hand S trigger zone
@@ -238,7 +265,7 @@ struct PanelView: View {
                 }
             }
             .frame(width: platterSize, height: platterSize)
-            .rotationEffect(.degrees(model.currentTime / secondsPerRev * 360))
+            .rotationEffect(.degrees(model.platterAngle))
             .allowsHitTesting(false)
             .place(CGRect(center: platterCenter, size: platterSize))
 
@@ -288,12 +315,19 @@ struct PanelView: View {
                     if d > .pi { d -= 2 * .pi }
                     if d < -.pi { d += 2 * .pi }
                     let media = d / (2 * .pi) * secondsPerRev
-                    scrubTime = min(max(scrubTime + media, 0), model.duration)
+                    let raw = scrubTime + media
+                    scrubTime = min(max(raw, model.lowerBound), model.upperBound)
+                    if raw != scrubTime {
+                        if !scrubAtLimit { scrubAtLimit = true; model.hitLimit() }
+                    } else {
+                        scrubAtLimit = false
+                    }
                     velEst += (media / dtEvt - velEst) * (1 - exp(-dtEvt / 0.04))
                     lastTime = v.time
                     model.scrub(to: scrubTime, velocity: velEst)
                 } else {
                     model.beginScrub()
+                    scrubAtLimit = false
                     scrubTime = model.currentTime
                     lastTime = v.time
                     velEst = 0

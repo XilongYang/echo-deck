@@ -18,6 +18,11 @@ final class Deck: @unchecked Sendable {
         var playing = false
         var finished = false
         var epoch: UInt64 = 0        // Bumped when the main thread moves the position, so the audio thread can't write over it
+        var limitLo: Double = 0
+        var limitHi: Double = .infinity
+        var loopA: Double = 0                // A-B loop in sample frames; loopB < 0 means none
+        var loopB: Double = -1
+        var wraps: UInt64 = 0                // Loop wrap count: lets the UI tell a rotated-to position from a wrap jump
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -52,6 +57,17 @@ final class Deck: @unchecked Sendable {
         right = nil
         buffer = nil
         lock.withLock { $0 = State() }
+    }
+
+    func setLimits(lo: Double, hi: Double) {
+        lock.withLock { $0.limitLo = lo; $0.limitHi = hi }
+    }
+
+    /// A-B loop in sample frames: wraps B → A; cancelled if a / b is nil or b <= a.
+    func setLoop(a: Double?, b: Double?) {
+        lock.withLock { st in
+            if let a, let b, b > a { st.loopA = a; st.loopB = b } else { st.loopB = -1 }
+        }
     }
 
     func snapshot() -> State { lock.withLock { $0 } }
@@ -161,8 +177,9 @@ final class Deck: @unchecked Sendable {
                 s.vel += (vcmd - s.vel) * velAlpha
                 s.pos += s.vel * dt
                 s.since += dt
-                if s.pos < 0 { s.pos = 0; s.vel = 0 }
-                else if s.pos > last { s.pos = last; s.vel = 0 }
+                let lo = max(s.limitLo, 0), hi = min(s.limitHi, last)
+                if s.pos < lo { s.pos = lo; s.vel = 0 }
+                else if s.pos > hi { s.pos = hi; s.vel = 0 }
 
                 let step = s.pos - prev
                 let speed = abs(step)
@@ -181,7 +198,10 @@ final class Deck: @unchecked Sendable {
                 oL = aL * g; oR = aR * g
             } else if s.playing {
                 s.pos += 1
-                if s.pos >= last {
+                if s.loopB >= 0 && s.pos >= s.loopB {
+                    s.pos = s.loopA
+                    s.wraps &+= 1
+                } else if s.pos >= last {
                     s.pos = last
                     s.playing = false
                     ended = true
@@ -202,6 +222,7 @@ final class Deck: @unchecked Sendable {
             st.gain = s.gain
             st.since = s.since
             st.seen = s.seen
+            st.wraps = s.wraps
             let n = Float(max(frameCount, 1))
             st.rmsL = max(st.rmsL, (sqL / n).squareRoot())
             st.rmsR = max(st.rmsR, (sqR / n).squareRoot())
