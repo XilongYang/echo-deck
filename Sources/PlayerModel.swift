@@ -23,6 +23,9 @@ final class PlayerModel {
     var cues: [Cue] = []
     var loopCueID: Int?
     var errorMessage: String?
+    var infoMessage: String?
+    var isTranscribing = false
+    var showAzureSettings = false
 
     /// A-B loop state: off → A set → B set (loop active)
     enum ABState { case off, a, ab }
@@ -226,6 +229,38 @@ final class PlayerModel {
         savedSubtitleRaw = parsed.isEmpty ? nil : raw
         savedSubtitleExt = parsed.isEmpty ? nil : ext
         persist()
+    }
+
+    // MARK: Generating subtitles with Azure
+
+    /// Long-press with no subtitles: transcribe with Azure, save the `.srt` beside the audio (never overwriting) and load it; opens the settings sheet if no key is set.
+    func generateSubtitles() {
+        guard hasOriginal, cues.isEmpty, !isTranscribing, !isRecording, let name = savedAudioName else { return }
+        guard let credentials = AzureCredentialStore.load() else {
+            showAzureSettings = true
+            return
+        }
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        isTranscribing = true
+        Task {
+            do {
+                let transcript = try await AzureTranscriber.transcribe(
+                    fileURL: docs.appendingPathComponent(name), credentials: credentials)
+                guard savedAudioName == name else { isTranscribing = false; return }
+                let sentences = Resegmenter.sentences(from: transcript)
+                guard !sentences.isEmpty else { throw AzureTranscriptionError.noSpeech }
+                let srt = SRTWriter.srt(sentences)
+                let fileName = try SRTWriter.save(srt, besideAudioNamed: name, in: docs)
+                applySubtitle(srt, ext: "srt")
+                infoMessage = "Generated \(sentences.count) subtitles and saved them as \(fileName) in the app's Documents folder (visible in the Files app)."
+            } catch AzureTranscriptionError.rejected {
+                errorMessage = AzureTranscriptionError.rejected.localizedDescription
+                showAzureSettings = true
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            isTranscribing = false
+        }
     }
 
     // MARK: Jump by sentence / loop

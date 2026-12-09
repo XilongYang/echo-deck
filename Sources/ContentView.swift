@@ -30,6 +30,20 @@ struct ContentView: View {
             guard case .success(let urls) = result else { return }
             open(urls)
         }
+        .sheet(isPresented: Binding(get: { model.showAzureSettings }, set: { model.showAzureSettings = $0 })) {
+            AzureSettingsView(onSaved: { model.generateSubtitles() })
+        }
+        .alert(
+            "Subtitles",
+            isPresented: Binding(
+                get: { model.infoMessage != nil },
+                set: { if !$0 { model.infoMessage = nil } }
+            )
+        ) {
+            Button("OK") { model.infoMessage = nil }
+        } message: {
+            Text(model.infoMessage ?? "")
+        }
         .alert(
             "Error",
             isPresented: Binding(
@@ -59,9 +73,26 @@ struct ContentView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 if model.cues.isEmpty {
-                    Text(model.hasOriginal ? "Open subtitles (.srt / .lrc) with the grey button" : "Open an audio file with the grey button")
-                        .foregroundStyle(Color.white.opacity(0.4))
-                        .padding(.top, 40)
+                    VStack(spacing: 14) {
+                        if model.isTranscribing {
+                            ProgressView().tint(.white)
+                            Text("Transcribing with Azure…")
+                        } else if model.hasOriginal {
+                            Text("Long-press here to generate subtitles with Azure")
+                            Text("or open a .srt / .lrc file with the grey button")
+                                .font(.footnote)
+                            Button("Azure settings") { model.showAzureSettings = true }
+                                .font(.footnote)
+                                .buttonStyle(.bordered)
+                                .tint(.gray)
+                        } else {
+                            Text("Open an audio file with the grey button")
+                        }
+                    }
+                    .foregroundStyle(Color.white.opacity(0.4))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 40)
                 }
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(model.cues) { cue in
@@ -86,6 +117,10 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 40)
+            }
+            .contentShape(Rectangle())
+            .onLongPressGesture(minimumDuration: 0.6) {
+                if model.cues.isEmpty { model.generateSubtitles() }
             }
             .onChange(of: model.currentCueID) { _, id in
                 guard let id else { return }
