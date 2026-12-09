@@ -19,6 +19,7 @@ struct PanelView: View {
     @State private var velEst: Double = 0
     @State private var seekDirection = 0
     @State private var scrubAtLimit = false
+    @State private var openPressing = false
 
     var body: some View {
         GeometryReader { geo in
@@ -256,8 +257,12 @@ struct PanelView: View {
                     .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
                 ForEach(0..<3, id: \.self) { i in
                     let a = (-100.0 + 120.0 * Double(i)) * .pi / 180
-                    Circle().fill(Color.white.opacity(0.65))
-                        .frame(width: 3, height: 3)
+                    let lit = i < model.resetDots
+                    let flash = model.resetFlash
+                    Circle().fill(flash ? Color.white : (lit ? Color.orange : Color.white.opacity(0.65)))
+                        .frame(width: flash ? 8 : (lit ? 6 : 3), height: flash ? 8 : (lit ? 6 : 3))
+                        .shadow(color: flash ? Color.white : (lit ? Color.orange.opacity(0.9) : .clear),
+                                radius: flash ? 8 : (lit ? 4 : 0))
                         .offset(x: CGFloat(cos(a)) * 44, y: CGFloat(sin(a)) * 44)
                 }
             }
@@ -344,12 +349,23 @@ struct PanelView: View {
             roundKey("plus", at: CGPoint(x: 625, y: 602), label: "Speed up") { stepRate(+1) }
             roundKey("minus", at: CGPoint(x: 573, y: 653), label: "Slow down") { stepRate(-1) }
 
-            Button { openFile() } label: {
-                Circle().fill(Color(white: 0.34))
-            }
-            .buttonStyle(.plain)
-            .place(CGRect(center: CGPoint(x: 175, y: 643), size: 46))
-            .accessibilityLabel("Open file")
+            Circle().fill(Color(white: 0.34))
+                .contentShape(Circle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in
+                            if !openPressing { openPressing = true; model.beginResetHold() }
+                        }
+                        .onEnded { v in
+                            openPressing = false
+                            let tap = model.endResetHold()
+                            if tap && hypot(v.translation.width, v.translation.height) < 20 { openFile() }
+                        }
+                )
+                .place(CGRect(center: CGPoint(x: 175, y: 643), size: 46))
+                .accessibilityLabel("Open file")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { openFile() }
         }
     }
 

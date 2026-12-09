@@ -25,6 +25,8 @@ final class PlayerModel {
     var errorMessage: String?
     var infoMessage: String?
     var isTranscribing = false
+    var resetDots = 0
+    var resetFlash = false
     var showAzureSettings = false
 
     /// A-B loop state: off → A set → B set (loop active)
@@ -37,6 +39,9 @@ final class PlayerModel {
     @ObservationIgnored private var fastSeekPressTime: CFTimeInterval = 0
     @ObservationIgnored private var fastSeekPressPos: TimeInterval = 0
     @ObservationIgnored private var restored = false
+    @ObservationIgnored private var resetTask: Task<Void, Never>?
+    @ObservationIgnored private var resetPressTime: CFTimeInterval = 0
+    @ObservationIgnored private var resetFired = false
     @ObservationIgnored private var tickCount = 0
     @ObservationIgnored private var savedAudioName: String?
     @ObservationIgnored private var savedSubtitleRaw: String?
@@ -229,6 +234,84 @@ final class PlayerModel {
         savedSubtitleRaw = parsed.isEmpty ? nil : raw
         savedSubtitleExt = parsed.isEmpty ? nil : ext
         persist()
+    }
+
+    // MARK: Long-press reset
+
+    func beginResetHold() {
+        resetTask?.cancel()
+        resetDots = 0
+        resetFired = false
+        resetPressTime = CACurrentMediaTime()
+        resetTask = Task { @MainActor in
+            for i in 1...3 {
+                try? await Task.sleep(for: .milliseconds(500))
+                if Task.isCancelled { return }
+                resetDots = i
+                haptic.impactOccurred()
+            }
+            resetFired = true
+            resetFlash = true
+            haptic.impactOccurred(intensity: 1)
+            try? await Task.sleep(for: .milliseconds(220))
+            resetFlash = false
+            resetDots = 0
+            resetAll()
+        }
+    }
+
+    func endResetHold() -> Bool {
+        if resetFired { return false }
+        resetTask?.cancel()
+        resetTask = nil
+        resetDots = 0
+        return CACurrentMediaTime() - resetPressTime < 0.5
+    }
+
+    private func resetAll() {
+        endFastSeek(allowJump: false)
+        if isScrubbing { endScrub() }
+        if isRecording {
+            _ = mic.stop()
+            isRecording = false
+            teardownLivePlayback()
+        }
+        originalDeck.setPlaying(false)
+        recordingDeck.setPlaying(false)
+        loopA = nil
+        loopB = nil
+        applyLoop()
+        engine.stop()
+        if let n = originalNode { engine.detach(n); originalNode = nil }
+        if let n = recordingNode { engine.detach(n); recordingNode = nil }
+        originalDeck.unload()
+        recordingDeck.unload()
+        routedDirect = nil
+        source = .original
+        hasOriginal = false
+        hasRecording = false
+        isPlaying = false
+        isScrubbing = false
+        abState = .off
+        loopCueID = nil
+        cues = []
+        title = "No audio"
+        duration = 0
+        currentTime = 0
+        rebasePlatter()
+        rate = 1.0
+        timePitch.rate = 1.0
+        levelL = 0
+        levelR = 0
+        recordingStartPosition = 0
+        savedAudioName = nil
+        savedSubtitleRaw = nil
+        savedSubtitleExt = nil
+        UserDefaults.standard.removeObject(forKey: Self.stateKey)
+        errorMessage = nil
+        infoMessage = nil
+        isTranscribing = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
     // MARK: Generating subtitles with Azure
