@@ -574,6 +574,10 @@ final class PlayerModel {
     // MARK: Hold to fast-forward / rewind (5x)
 
     static let fastSeekSpeed = 5.0
+    /// Past 5 s of holding it goes to 50x and mutes (it would only be noise).
+    static let fastSeekBoostAfter = 5.0
+    static let fastSeekBoostSpeed = 50.0
+    @ObservationIgnored private var fastSeekMuted = false
 
     func beginFastSeek(direction d: Int) {
         guard canControl, !isScrubbing else { return }
@@ -599,6 +603,7 @@ final class PlayerModel {
         seekTimer = nil
         seekDir = 0
         endScrub()
+        if fastSeekMuted { fastSeekMuted = false; engine.mainMixerNode.outputVolume = 1 }
         if allowJump, !cues.isEmpty, source == .original, !isRecording,
            CACurrentMediaTime() - fastSeekPressTime < 0.2 {
             seek(to: fastSeekPressPos)
@@ -611,7 +616,10 @@ final class PlayerModel {
         let now = CACurrentMediaTime()
         let dt = now - lastSeekTick
         lastSeekTick = now
-        let v = Double(seekDir) * Self.fastSeekSpeed
+        let boosted = now - fastSeekPressTime >= Self.fastSeekBoostAfter
+        if boosted && !fastSeekMuted { fastSeekMuted = true; engine.mainMixerNode.outputVolume = 0 }
+        let speed = boosted ? Self.fastSeekBoostSpeed : Self.fastSeekSpeed
+        let v = Double(seekDir) * speed
         let raw = seekPos + v * dt
         seekPos = min(max(raw, lowerBound), upperBound)
         if raw != seekPos {

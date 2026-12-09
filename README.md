@@ -7,7 +7,7 @@ SwiftUI listening-practice / shadowing app for iOS 17+, styled after a hardware 
 | Where | What |
 |---|---|
 | Platter | Drag to scratch; tap the center hole to play / pause |
-| Left half | Hold the upper / lower part to rewind / fast-forward (5x); tap to jump a sentence |
+| Left half | Hold the upper / lower part to rewind / fast-forward (5x, 50x and muted after 5 s); tap to jump a sentence |
 | Top lights | Tap to cycle the A-B loop: set A, set B, clear |
 | `S` (upper right) | Switch original / recording |
 | Grey button | Tap to open audio or `.srt` / `.lrc` |
