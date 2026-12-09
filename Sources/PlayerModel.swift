@@ -300,9 +300,11 @@ final class PlayerModel {
         routedDirect = direct
     }
 
+    /// ■: pause, clear A-B (first, or 0 would clamp to A), go to 0.
     func stop() {
         guard hasAudio, !isRecording else { return }
         if isPlaying { togglePlay() }
+        clearLoop()
         seek(to: 0)
     }
 

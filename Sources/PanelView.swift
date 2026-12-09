@@ -62,7 +62,7 @@ struct PanelView: View {
 
     private var label: some View {
         ZStack(alignment: .topLeading) {
-            abLight(lit: model.abState == .a).place(CGRect(x: 293, y: 128, width: 6, height: 6))
+            abLight(lit: model.abState != .off).place(CGRect(x: 293, y: 128, width: 6, height: 6))
             abLight(lit: model.abState == .ab).place(CGRect(x: 383, y: 128, width: 6, height: 6))
 
         }
@@ -181,12 +181,9 @@ struct PanelView: View {
                             moving: model.isPlaying || model.isScrubbing || model.isRecording,
                             fontSize: 34)
                 HStack(spacing: 6) {
-                    Text(model.hasOriginal ? model.title.uppercased() : "TODAY")
-                        .font(.system(size: 17, weight: .heavy).width(.condensed))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.5)
-                    Spacer(minLength: 0)
+                    MarqueeText(text: model.hasOriginal ? model.title.uppercased() : "TODAY",
+                                font: .system(size: 17, weight: .heavy).width(.condensed))
+                        .frame(maxWidth: .infinity, minHeight: 22, maxHeight: 22)
                     Text(model.sourceLetter)
                         .font(.system(size: 13, weight: .bold, design: .monospaced))
                         .foregroundStyle(.black)

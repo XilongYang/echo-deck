@@ -11,7 +11,7 @@ SwiftUI listening-practice / shadowing app for iOS 17+, styled after a hardware 
 | Top lights | Tap to cycle the A-B loop: set A, set B, clear |
 | `S` (upper right) | Switch original / recording |
 | Grey button | Tap to open audio or `.srt` / `.lrc` |
-| ● ▶ ■ | Record, play / pause, stop |
+| ● ▶ ■ | Record, play / pause, stop (clears A-B, back to 0) |
 | ＋ − | Speed 0.5×–2× |
 
 ## Notes
