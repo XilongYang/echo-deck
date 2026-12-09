@@ -1,0 +1,87 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ContentView: View {
+    @State private var model = PlayerModel()
+    @State private var showImporter = false
+
+    var body: some View {
+        VStack(spacing: 8) {
+            PanelView(
+                model: model,
+                openFile: { showImporter = true }
+            )
+            .aspectRatio(PanelView.canvas.width / PanelView.canvas.height, contentMode: .fit)
+            .layoutPriority(1)
+            transcript
+        }
+        .background(Color.black.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .fileImporter(
+            isPresented: $showImporter,
+            allowedContentTypes: [.audio, .data],
+            allowsMultipleSelection: false
+        ) { result in
+            guard case .success(let urls) = result else { return }
+            open(urls)
+        }
+        .alert(
+            "出错了",
+            isPresented: Binding(
+                get: { model.errorMessage != nil },
+                set: { if !$0 { model.errorMessage = nil } }
+            )
+        ) {
+            Button("好") { model.errorMessage = nil }
+        } message: {
+            Text(model.errorMessage ?? "")
+        }
+    }
+
+    // MARK: Opening files
+
+    private static let subtitleExtensions: Set<String> = ["srt", "lrc"]
+
+    private func open(_ urls: [URL]) {
+        func isSubtitle(_ u: URL) -> Bool { Self.subtitleExtensions.contains(u.pathExtension.lowercased()) }
+        for url in urls where !isSubtitle(url) { model.loadAudio(from: url) }
+        for url in urls where isSubtitle(url) { model.loadSubtitle(from: url) }
+    }
+
+    // MARK: Subviews
+
+    private var transcript: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                if model.cues.isEmpty {
+                    Text(model.hasOriginal ? "再按左下灰色圆钮打开字幕（.srt / .lrc）" : "按左下灰色圆钮打开音频文件")
+                        .foregroundStyle(Color.white.opacity(0.4))
+                        .padding(.top, 40)
+                }
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(model.cues) { cue in
+                        let active = cue.id == model.currentCueID
+                        Text(cue.text)
+                            .font(.body)
+                            .foregroundStyle(active ? Color.white : Color.white.opacity(0.35))
+                            .padding(.vertical, 2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if model.source == .original && !model.isRecording { model.seek(to: cue.start) }
+                            }
+                            .id(cue.id)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 40)
+            }
+            .onChange(of: model.currentCueID) { _, id in
+                guard let id else { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(id, anchor: .center)
+                }
+            }
+        }
+    }
+}

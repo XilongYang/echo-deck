@@ -1,0 +1,555 @@
+import AVFoundation
+import MediaPlayer
+import Observation
+
+@MainActor
+@Observable
+final class PlayerModel {
+    var title = "未选择音频"
+    var duration: TimeInterval = 0
+    var currentTime: TimeInterval = 0
+    var isPlaying = false
+    var isScrubbing = false
+    var hasOriginal = false
+    var hasAudio: Bool { hasOriginal || hasRecording }
+    var canControl: Bool { hasAudio || isRecording }
+    var rate: Float = 1.0
+    var levelL: Float = 0
+    var levelR: Float = 0
+    var cues: [Cue] = []
+    var errorMessage: String?
+
+    enum Source { case original, recording }
+    var source: Source = .original
+    var isRecording = false
+    var hasRecording = false
+    var sourceLetter: String { (isRecording || source == .recording) ? "R" : "A" }
+
+    static let maxRecordingSeconds = 300.0
+
+    @ObservationIgnored private let originalDeck = Deck()
+    @ObservationIgnored private let recordingDeck = Deck()
+    /// Playback head over the timeline being recorded, so scratching while recording is audible.
+    @ObservationIgnored private let liveDeck = Deck()
+    @ObservationIgnored private var liveNode: AVAudioSourceNode?
+    @ObservationIgnored private var originalNode: AVAudioSourceNode?
+    @ObservationIgnored private var recordingNode: AVAudioSourceNode?
+    /// Original's position when recording started (switching back resumes here).
+    @ObservationIgnored private var recordingStartPosition: TimeInterval = 0
+    @ObservationIgnored private let mic = MicRecorder()
+    /// Record head (timeline position): follows the wall clock, or the hand while scratching.
+    @ObservationIgnored private var recordHead: TimeInterval = 0
+    @ObservationIgnored private var recordAnchorHead: TimeInterval = 0
+    @ObservationIgnored private var recordAnchorTime: CFTimeInterval = 0
+    @ObservationIgnored private let engine = AVAudioEngine()
+    @ObservationIgnored private let timePitch = AVAudioUnitTimePitch()
+    private var deck: Deck { source == .original ? originalDeck : recordingDeck }
+    private var activeNode: AVAudioSourceNode? { source == .original ? originalNode : recordingNode }
+    @ObservationIgnored private var graphReady = false
+    @ObservationIgnored private var routedDirect: Bool?
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var seekDir = 0
+    @ObservationIgnored private var seekPos: TimeInterval = 0
+    @ObservationIgnored private var seekTimer: Timer?
+    @ObservationIgnored private var lastSeekTick = CACurrentMediaTime()
+
+    var currentCueID: Int? {
+        guard source == .original, !isRecording else { return nil }
+        return cues.last(where: { $0.start <= currentTime })?.id
+    }
+
+    init() {
+        Self.removeOldDebugLogs()
+        setupRemoteCommands()
+    }
+
+    private static func removeOldDebugLogs() {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        for name in ["latency.log", "volumekeys.log"] {
+            try? FileManager.default.removeItem(at: docs.appendingPathComponent(name))
+        }
+    }
+
+    /// Playback + recording: speaker output, A2DP only (no call-mode Bluetooth mic) so headphones keep their quality.
+    private func configureSession() throws {
+        let s = AVAudioSession.sharedInstance()
+        try s.setCategory(.playAndRecord, mode: .default,
+                          options: [.defaultToSpeaker, .allowBluetoothA2DP])
+        try? s.setPreferredIOBufferDuration(0.005)
+        try s.setActive(true)
+    }
+
+    private func ensureEngineRunning() throws {
+        if !graphReady {
+            engine.attach(timePitch)
+            graphReady = true
+        }
+        // Touch the mixer first: prepare() throws an uncatchable ObjC exception if nothing is connected to the output
+        _ = engine.mainMixerNode
+        if !engine.isRunning {
+            engine.prepare()
+            try engine.start()
+        }
+    }
+
+    // MARK: Import
+
+    func loadAudio(from url: URL) {
+        guard !isRecording else {
+            errorMessage = "请先停止录音，再打开文件"
+            return
+        }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let dest = docs.appendingPathComponent(url.lastPathComponent)
+            // No copy when the file is already in Documents (it would delete the source first)
+            if url.standardizedFileURL.resolvingSymlinksInPath().path
+                != dest.standardizedFileURL.resolvingSymlinksInPath().path {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: url, to: dest)
+            }
+
+            let file = try AVAudioFile(forReading: dest)
+            guard let buf = AVAudioPCMBuffer(
+                pcmFormat: file.processingFormat,
+                frameCapacity: AVAudioFrameCount(file.length)
+            ) else {
+                errorMessage = "无法分配音频缓冲区"
+                return
+            }
+            try file.read(into: buf)
+
+            try configureSession()
+
+            deck.setPlaying(false)
+            engine.stop()
+            if let old = originalNode { engine.detach(old) }
+            source = .original
+
+            originalDeck.load(buf)
+            originalNode = makeNode(for: originalDeck)
+            if !graphReady {
+                engine.attach(timePitch)
+                graphReady = true
+            }
+            timePitch.rate = rate
+            routedDirect = nil
+            applyRoute()
+            engine.prepare()
+            try engine.start()
+
+            title = url.deletingPathExtension().lastPathComponent
+            duration = Double(deck.length) / deck.sampleRate
+            currentTime = 0
+            isPlaying = false
+            isScrubbing = false
+            cues = []
+            hasOriginal = true
+            startTimer()
+            updateNowPlaying()
+        } catch {
+            errorMessage = "音频加载失败：\(error.localizedDescription)"
+        }
+    }
+
+    func loadSubtitle(from url: URL) {
+        guard hasOriginal else {
+            errorMessage = "请先打开音频文件，再打开字幕"
+            return
+        }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else {
+            errorMessage = "字幕读取失败"
+            return
+        }
+        var raw: String?
+        for e in [String.Encoding.utf8, .utf16, .shiftJIS] {
+            if let s = String(data: data, encoding: e) { raw = s; break }
+        }
+        guard let raw else {
+            errorMessage = "字幕编码无法识别"
+            return
+        }
+        let parsed = SubtitleParser.parse(raw, ext: url.pathExtension)
+        if parsed.isEmpty {
+            errorMessage = "没有解析到任何字幕（支持 SRT / LRC）"
+        }
+        cues = parsed
+    }
+
+    // MARK: Playback control
+
+    func togglePlay() {
+        guard hasAudio, !isRecording else { return }
+        let playing = deck.snapshot().playing
+        deck.setPlaying(!playing)
+        isPlaying = !playing
+        updateNowPlaying()
+    }
+
+    func seek(to time: TimeInterval) {
+        guard hasAudio, !isRecording else { return }
+        let t = min(max(0, time), duration)
+        deck.seek(frames: t * deck.sampleRate)
+        currentTime = t
+        updateNowPlaying()
+    }
+
+    func skip(_ seconds: TimeInterval) {
+        seek(to: currentTime + seconds)
+    }
+
+    func setRate(_ r: Float) {
+        rate = r
+        if !isScrubbing { timePitch.rate = r; applyRoute() }
+        updateNowPlaying()
+    }
+
+    /// AVAudioUnitTimePitch adds ~90 ms of latency even when bypassed, so route around it at 1x, scrubbing and fast seek.
+    private func applyRoute() {
+        guard let node = activeNode else { return }
+        let direct = isScrubbing || abs(rate - 1.0) < 0.001
+        guard routedDirect != direct else { return }
+        let fmt = node.outputFormat(forBus: 0)
+        engine.disconnectNodeOutput(node)
+        engine.disconnectNodeOutput(timePitch)
+        if direct {
+            engine.connect(node, to: engine.mainMixerNode, format: fmt)
+        } else {
+            engine.connect(node, to: timePitch, format: fmt)
+            engine.connect(timePitch, to: engine.mainMixerNode, format: fmt)
+        }
+        routedDirect = direct
+    }
+
+    func stop() {
+        guard hasAudio, !isRecording else { return }
+        if isPlaying { togglePlay() }
+        seek(to: 0)
+    }
+
+    // MARK: Recording / original switch
+
+    private func makeNode(for d: Deck) -> AVAudioSourceNode {
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: d.sampleRate, channels: 2)!
+        let node = d.makeSourceNode(format: fmt)
+        engine.attach(node)
+        return node
+    }
+
+    func toggleRecording() {
+        if isRecording { finishRecording(); return }
+        AVAudioApplication.requestRecordPermission { [weak self] granted in
+            Task { @MainActor in
+                guard let self else { return }
+                if granted {
+                    self.beginRecording()
+                } else {
+                    self.errorMessage = "没有麦克风权限，请到「设置 → 隐私与安全性 → 麦克风」里允许 Echo Deck"
+                }
+            }
+        }
+    }
+
+    private func beginRecording() {
+        guard !isRecording else { return }
+        endFastSeek()
+        if isScrubbing { endScrub() }
+        do {
+            try configureSession()
+            try ensureEngineRunning()
+        } catch {
+            errorMessage = "无法开始录音：\(error.localizedDescription)"
+            return
+        }
+        // Original position P: 0 with no original; with the recording selected, where the original was frozen
+        let p: TimeInterval
+        if !hasOriginal {
+            p = 0
+        } else if source == .original {
+            p = currentTime
+        } else {
+            p = originalDeck.snapshot().pos / originalDeck.sampleRate
+        }
+        if deck.snapshot().playing { deck.setPlaying(false) }
+        if source == .recording, hasOriginal { activate(.original, seekTo: nil, play: false) }
+        do {
+            try mic.start(maxSeconds: Self.maxRecordingSeconds)
+        } catch {
+            errorMessage = "无法开始录音：\(error.localizedDescription)"
+            return
+        }
+        setupLivePlayback()
+        recordingStartPosition = p
+        recordHead = 0
+        recordAnchorHead = 0
+        recordAnchorTime = CACurrentMediaTime()
+        isRecording = true
+        isPlaying = false
+        duration = Self.maxRecordingSeconds
+        currentTime = 0
+        startTimer()
+        updateNowPlaying()
+    }
+
+    private func finishRecording() {
+        guard isRecording else { return }
+        endFastSeek()
+        if isScrubbing { endScrub() }
+        let (samples, sr) = mic.stop()
+        isRecording = false
+        teardownLivePlayback()
+        guard samples.count >= Int(sr * 0.3),                           // Too short: treat as an accidental tap and keep the previous take
+              let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sr,
+                                      channels: 1, interleaved: false),
+              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count))
+        else {
+            syncFromDeck()
+            return
+        }
+        buf.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { src in
+            buf.floatChannelData![0].update(from: src.baseAddress!, count: samples.count)
+        }
+        if let old = recordingNode { engine.detach(old) }
+        recordingDeck.load(buf)
+        recordingNode = makeNode(for: recordingDeck)
+        hasRecording = true
+        try? ensureEngineRunning()
+        activate(.recording, seekTo: 0, play: true)
+    }
+
+    /// Connect the recording timeline to the engine; audible only while scratching / fast seeking.
+    private func setupLivePlayback() {
+        guard let tl = mic.timeline else { return }
+        liveDeck.load(tl)
+        liveDeck.setLiveLength(0)
+        let node = makeNode(for: liveDeck)
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: liveDeck.sampleRate, channels: 2)!
+        engine.connect(node, to: engine.mainMixerNode, format: fmt)
+        liveNode = node
+    }
+
+    private func teardownLivePlayback() {
+        if let n = liveNode {
+            engine.disconnectNodeOutput(n)
+            engine.detach(n)                  // Detach the node before freeing the buffer
+            liveNode = nil
+        }
+        liveDeck.unload()
+    }
+
+    private func syncFromDeck() {
+        let d = deck
+        duration = Double(d.length) / d.sampleRate
+        currentTime = d.snapshot().pos / d.sampleRate
+    }
+
+    func toggleSource() {
+        guard hasOriginal, hasRecording, !isRecording else { return }
+        if source == .original {
+            activate(.recording, seekTo: 0, play: true)
+        } else {
+            activate(.original, seekTo: recordingStartPosition, play: true)
+        }
+    }
+
+    private func activate(_ s: Source, seekTo: TimeInterval?, play: Bool) {
+        endFastSeek()
+        if isScrubbing { endScrub() }
+        deck.setPlaying(false)
+        if let old = activeNode { engine.disconnectNodeOutput(old) }
+        source = s
+        routedDirect = nil
+        applyRoute()
+        let d = deck
+        if let t = seekTo { d.seek(frames: min(max(t, 0), Double(d.length) / d.sampleRate) * d.sampleRate) }
+        duration = Double(d.length) / d.sampleRate
+        currentTime = d.snapshot().pos / d.sampleRate
+        if play { d.setPlaying(true) }
+        isPlaying = play
+        updateNowPlaying()
+    }
+
+    // MARK: Hold to fast-forward / rewind (5x)
+
+    static let fastSeekSpeed = 5.0
+
+    func beginFastSeek(direction d: Int) {
+        guard canControl, !isScrubbing else { return }
+        let v = Double(d) * Self.fastSeekSpeed
+        beginScrub(initialVelocity: v)
+        seekPos = currentTime
+        seekDir = d
+        lastSeekTick = CACurrentMediaTime()
+        scrub(to: seekPos, velocity: v)
+        seekTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.seekTick() }
+        }
+    }
+
+    func endFastSeek() {
+        guard seekDir != 0 else { return }
+        seekTimer?.invalidate()
+        seekTimer = nil
+        seekDir = 0
+        endScrub()
+    }
+
+    private func seekTick() {
+        guard seekDir != 0 else { return }
+        let now = CACurrentMediaTime()
+        let dt = now - lastSeekTick
+        lastSeekTick = now
+        let v = Double(seekDir) * Self.fastSeekSpeed
+        seekPos = min(max(seekPos + v * dt, 0), duration)
+        scrub(to: seekPos, velocity: v)
+    }
+
+    // MARK: Scratching
+
+    func beginScrub(initialVelocity: Double = 0) {
+        guard canControl, !isScrubbing else { return }
+        isScrubbing = true
+        if isRecording {
+            mic.setWriting(false)
+            liveDeck.setLiveLength(mic.extentFrames)
+            liveDeck.seek(frames: recordHead * liveDeck.sampleRate)
+            liveDeck.beginScratch(velocity: initialVelocity * liveDeck.sampleRate)
+            return
+        }
+        applyRoute()
+        deck.beginScratch(velocity: initialVelocity * deck.sampleRate)
+        timePitch.rate = 1.0
+    }
+
+    func scrub(to time: TimeInterval, velocity: Double) {
+        guard isScrubbing else { return }
+        let t = min(max(0, time), duration)
+        currentTime = t
+        if isRecording {
+            recordHead = t
+            liveDeck.setScratch(frames: t * liveDeck.sampleRate, velocity: velocity * liveDeck.sampleRate)
+            return
+        }
+        deck.setScratch(frames: t * deck.sampleRate, velocity: velocity * deck.sampleRate)
+    }
+
+    func endScrub() {
+        guard isScrubbing else { return }
+        isScrubbing = false
+        if isRecording {
+            liveDeck.endScratch()
+            recordAnchorHead = recordHead
+            recordAnchorTime = CACurrentMediaTime()
+            mic.seekWrite(seconds: recordHead)
+            mic.setWriting(true)
+            return
+        }
+        deck.endScratch()
+        timePitch.rate = rate
+        applyRoute()
+        updateNowPlaying()
+    }
+
+    // MARK: Timer (syncs the audio thread's position to the UI)
+
+    private func startTimer() {
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+    }
+
+    private func tick() {
+        if isRecording {
+            // Recording: time follows the wall clock (mic blocks are too coarse to drive the display); while scratching, the hand.
+            if !isScrubbing {
+                recordHead = recordAnchorHead + (CACurrentMediaTime() - recordAnchorTime)
+                currentTime = recordHead
+            }
+            let rms = mic.takeLevel()
+            if isScrubbing {
+                let p = liveDeck.takeLevels()
+                levelL = Self.meter(levelL, peak: p.left)
+                levelR = Self.meter(levelR, peak: p.right)
+            } else {
+                levelL = Self.meter(levelL, peak: rms)
+                levelR = Self.meter(levelR, peak: rms)
+            }
+            if recordHead >= Self.maxRecordingSeconds || mic.isFull { finishRecording() }
+            return
+        }
+        guard hasAudio else { return }
+        let s = deck.snapshot()
+        if !isScrubbing { currentTime = s.pos / deck.sampleRate }
+        if isPlaying != s.playing {
+            isPlaying = s.playing
+            updateNowPlaying()
+        }
+        let peaks = deck.takeLevels()
+        levelL = Self.meter(levelL, peak: peaks.left)
+        levelR = Self.meter(levelR, peak: peaks.right)
+    }
+
+    /// Level meter scale: -54…0 dB → 0…1, instant attack, ~0.4 s release.
+    private static func meter(_ current: Float, peak: Float) -> Float {
+        let db = peak > 0 ? 20 * log10(peak) : -120   // `peak` is actually RMS here
+        let target = min(max((db + 54) / 54, 0), 1)
+        return max(target, current - 1.0 / (0.4 * 60))
+    }
+
+    // MARK: Lock screen / headphones / Control Center
+
+    private func setupRemoteCommands() {
+        let c = MPRemoteCommandCenter.shared()
+
+        c.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                if let s = self, !s.isPlaying { s.togglePlay() }
+            }
+            return .success
+        }
+        c.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                if let s = self, s.isPlaying { s.togglePlay() }
+            }
+            return .success
+        }
+        c.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlay() }
+            return .success
+        }
+        c.skipBackwardCommand.preferredIntervals = [5]
+        c.skipBackwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.skip(-5) }
+            return .success
+        }
+        c.skipForwardCommand.preferredIntervals = [5]
+        c.skipForwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.skip(5) }
+            return .success
+        }
+        c.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let pos = e.positionTime
+            Task { @MainActor in self?.seek(to: pos) }
+            return .success
+        }
+    }
+
+    private func updateNowPlaying() {
+        guard hasAudio else { return }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: hasOriginal ? title : "录音",
+            MPMediaItemPropertyPlaybackDuration: duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(rate) : 0.0,
+        ]
+    }
+}

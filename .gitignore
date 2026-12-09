@@ -1,0 +1,8 @@
+*.xcodeproj/
+Sources/Info.plist
+build/
+build-device/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.DS_Store
