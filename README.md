@@ -1,4 +1,4 @@
-# EchoDeck
+# Echo Deck
 
 SwiftUI listening-practice / shadowing app for iOS 17+, styled after a hardware recorder: scratch the platter, loop A-B, record yourself and compare.
 

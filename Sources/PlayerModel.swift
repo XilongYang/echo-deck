@@ -708,7 +708,7 @@ final class PlayerModel {
         seekDir = d
         lastSeekTick = CACurrentMediaTime()
         scrub(to: seekPos, velocity: v)
-        seekTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        seekTimer = Self.commonModeTimer(interval: 1.0 / 60.0) { [weak self] in
             Task { @MainActor in self?.seekTick() }
         }
     }
@@ -802,9 +802,16 @@ final class PlayerModel {
 
     // MARK: Timer (syncs the audio thread's position to the UI)
 
+    /// Timer in .common mode: scrolling the subtitle list switches the run loop to tracking mode and would freeze a default-mode timer (and the platter).
+    private static func commonModeTimer(interval: TimeInterval, _ fire: @escaping () -> Void) -> Timer {
+        let t = Timer(timeInterval: interval, repeats: true) { _ in fire() }
+        RunLoop.main.add(t, forMode: .common)
+        return t
+    }
+
     private func startTimer() {
         guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        timer = Self.commonModeTimer(interval: 1.0 / 60.0) { [weak self] in
             Task { @MainActor in self?.tick() }
         }
     }

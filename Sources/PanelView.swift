@@ -20,6 +20,7 @@ struct PanelView: View {
     @State private var seekDirection = 0
     @State private var scrubAtLimit = false
     @State private var openPressing = false
+    @State private var switchPressed = false
 
     var body: some View {
         GeometryReader { geo in
@@ -162,8 +163,8 @@ struct PanelView: View {
     private var switchZone: some View {
         SeekTouchZone(
             direction: { model.hasRecording && !model.isRecording && Self.isSwitchZone($0) ? 1 : 0 },
-            onBegan: { _ in model.toggleSource() },
-            onEnded: { }
+            onBegan: { _ in switchPressed = true; model.toggleSource() },
+            onEnded: { switchPressed = false }
         )
         .frame(width: 720, height: 1050)
         .accessibilityLabel("Upper right: switch between recording and original (S)")
@@ -202,17 +203,17 @@ struct PanelView: View {
     // MARK: S key (visual)
 
     private var sideButtons: some View {
-        letterBox("S", size: 14)
+        letterBox("S", size: 14, pressed: switchPressed)
             .place(CGRect(x: 636, y: 236, width: 22, height: 22))
     }
 
-    private func letterBox(_ letter: String, size: CGFloat) -> some View {
+    private func letterBox(_ letter: String, size: CGFloat, pressed: Bool = false) -> some View {
         Text(letter)
             .font(.system(size: size, weight: .semibold))
-            .foregroundStyle(.white.opacity(0.9))
+            .foregroundStyle(pressed ? Color.orange : Color.white.opacity(0.9))
             .frame(width: size + 8, height: size + 8)
             .overlay(RoundedRectangle(cornerRadius: 3)
-                .strokeBorder(Color.white.opacity(0.85), lineWidth: 1.2))
+                .strokeBorder(pressed ? Color.orange : Color.white.opacity(0.85), lineWidth: 1.2))
     }
 
     // MARK: Platter
@@ -349,7 +350,7 @@ struct PanelView: View {
             roundKey("plus", at: CGPoint(x: 625, y: 602), label: "Speed up") { stepRate(+1) }
             roundKey("minus", at: CGPoint(x: 573, y: 653), label: "Slow down") { stepRate(-1) }
 
-            Circle().fill(Color(white: 0.34))
+            Circle().fill(openPressing ? Color(white: 0.55) : Color(white: 0.34))
                 .contentShape(Circle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
@@ -371,15 +372,10 @@ struct PanelView: View {
 
     private func roundKey(_ symbol: String, at c: CGPoint, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            ZStack {
-                Circle().fill(Color(white: 0.06))
-                Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 1.2)
-                Image(systemName: symbol)
-                    .font(.system(size: 20, weight: .light))
-                    .foregroundStyle(.white.opacity(0.85))
-            }
+            Image(systemName: symbol)
+                .font(.system(size: 20, weight: .light))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RoundKeyStyle())
         .disabled(!model.hasAudio)
         .place(CGRect(center: c, size: 50))
         .accessibilityLabel(label)
@@ -468,6 +464,19 @@ private struct PanelKeyStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .overlay(Color.white.opacity(configuration.isPressed ? 0.08 : 0))
+    }
+}
+
+private struct RoundKeyStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        let down = configuration.isPressed
+        ZStack {
+            Circle().fill(Color(white: down ? 0.16 : 0.06))
+            Circle().strokeBorder(down ? Color.orange : Color.white.opacity(0.35), lineWidth: 1.2)
+            configuration.label
+                .foregroundStyle(down ? Color.orange : Color.white.opacity(enabled ? 0.85 : 0.35))
+        }
     }
 }
 
