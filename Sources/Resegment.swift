@@ -129,18 +129,62 @@ enum Resegmenter {
             guard let start = find(needle, in: text, from: cursor) else { continue }
             let end = start + needle.count
             cursor = end
-            let idx = words.indices.filter { words[$0].start < end && words[$0].end > start }
-            guard let firstI = idx.first, let lastI = idx.last else { continue }
-            let first = words[firstI], last = words[lastI]
-            let prev = firstI > 0 ? words[firstI - 1] : nil
-            let next = lastI < words.count - 1 ? words[lastI + 1] : nil
-            let (s, e) = padBounds(
-                startMs: first.offsetMs, endMs: last.offsetMs + last.durationMs,
-                prevEndMs: prev.map { $0.offsetMs + $0.durationMs },
-                nextStartMs: next?.offsetMs, totalMs: totalMs)
-            result.append(TimedSentence(text: sentence, startMs: s, endMs: e))
+            for (ps, pe) in pieces(start: start, end: end, text: text, words: words) {
+                var pv = String.UnicodeScalarView()
+                pv.append(contentsOf: text[ps..<pe])
+                let pieceText = String(pv).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !pieceText.isEmpty else { continue }
+                let idx = words.indices.filter { words[$0].start < pe && words[$0].end > ps }
+                guard let firstI = idx.first, let lastI = idx.last else { continue }
+                let first = words[firstI], last = words[lastI]
+                let prev = firstI > 0 ? words[firstI - 1] : nil
+                let next = lastI < words.count - 1 ? words[lastI + 1] : nil
+                let (s, e) = padBounds(
+                    startMs: first.offsetMs, endMs: last.offsetMs + last.durationMs,
+                    prevEndMs: prev.map { $0.offsetMs + $0.durationMs },
+                    nextStartMs: next?.offsetMs, totalMs: totalMs)
+                result.append(TimedSentence(text: pieceText, startMs: s, endMs: e))
+            }
         }
         return result
+    }
+
+    static let longLength = 28
+    static let minPiece = 12
+    static let minTail = 6
+    static let pauseMs = 450.0
+    private static let commas: Set<Unicode.Scalar> = ["、", "，", ",", "､"]
+
+    private static func isJapaneseScalar(_ s: Unicode.Scalar) -> Bool {
+        switch s.value {
+        case 0x3040...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xFF66...0xFF9F: return true
+        default: return false
+        }
+    }
+
+    private static func pieces(start: Int, end: Int, text: [Unicode.Scalar], words: [TimelineWord]) -> [(Int, Int)] {
+        let whole = [(start, end)]
+        guard end - start > longLength else { return whole }
+        let jp = text[start..<end].filter(isJapaneseScalar).count
+        guard jp * 2 >= end - start else { return whole }
+
+        var cuts = Set<Int>()
+        for p in (start + 1)..<end where commas.contains(text[p - 1]) { cuts.insert(p) }
+        if words.count > 1 {
+            for i in 0..<(words.count - 1) {
+                let a = words[i], b = words[i + 1]
+                guard a.end > start, a.end < end else { continue }
+                if b.offsetMs - (a.offsetMs + a.durationMs) >= pauseMs { cuts.insert(a.end) }
+            }
+        }
+        var out: [(Int, Int)] = []
+        var cur = start
+        for c in cuts.sorted() where c - cur >= minPiece && end - c >= minTail {
+            out.append((cur, c))
+            cur = c
+        }
+        out.append((cur, end))
+        return out
     }
 
     /// Pad each side by up to padMs, capped at half the silence to the neighbouring word, so adjacent sentences meet but never overlap.
