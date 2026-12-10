@@ -17,7 +17,7 @@ SwiftUI listening-practice / shadowing app for iOS 17+, styled after a hardware 
 ## Notes
 
 - Recording stays in memory only: one take, 5 minutes max. Moving the platter while recording leaves a gap going forward and overwrites going back.
-- Tap a subtitle to jump, long-press to loop it.
+- Tap a subtitle to jump, long-press to loop it. A same-named `.srt` / `.lrc` beside the audio (or in Documents) loads automatically.
 - No subtitles: long-press the subtitle area to transcribe with Azure (Fast Transcription) and save an `.srt` beside the audio. Needs a Speech resource name and key (kept in the Keychain). The audio file is uploaded; recordings never are.
 - The last file, position, loop and speed are restored on launch.
 

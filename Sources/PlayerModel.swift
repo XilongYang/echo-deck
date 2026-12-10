@@ -221,6 +221,31 @@ final class PlayerModel {
         applySubtitle(raw, ext: url.pathExtension)
     }
 
+    /// After opening audio, load a same-named `.srt` (then `.lrc`) from the audio's directory or Documents.
+    func loadMatchingSubtitle(for audioURL: URL) {
+        guard hasOriginal, savedAudioName == audioURL.lastPathComponent else { return }
+        let access = audioURL.startAccessingSecurityScopedResource()
+        defer { if access { audioURL.stopAccessingSecurityScopedResource() } }
+        let base = audioURL.deletingPathExtension().lastPathComponent
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        for dir in [audioURL.deletingLastPathComponent(), docs] {
+            for ext in ["srt", "lrc"] {
+                let names: [String]
+                if let listing = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+                    names = listing.filter { $0.lowercased() == "\(base.lowercased()).\(ext)" }
+                } else {
+                    names = ["\(base).\(ext)", "\(base).\(ext.uppercased())"]
+                }
+                for name in names {
+                    let url = dir.appendingPathComponent(name)
+                    guard (try? Data(contentsOf: url)) != nil else { continue }
+                    loadSubtitle(from: url)
+                    if !cues.isEmpty { return }
+                }
+            }
+        }
+    }
+
     private func applySubtitle(_ raw: String, ext: String) {
         // Sort and renumber: sentence jumps rely on order
         let parsed = SubtitleParser.parse(raw, ext: ext)
