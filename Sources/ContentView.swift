@@ -25,7 +25,7 @@ struct ContentView: View {
         .fileImporter(
             isPresented: $showImporter,
             allowedContentTypes: [.audio, .data],
-            allowsMultipleSelection: true
+            allowsMultipleSelection: false
         ) { result in
             guard case .success(let urls) = result else { return }
             open(urls)
@@ -63,11 +63,13 @@ struct ContentView: View {
 
     private func open(_ urls: [URL]) {
         func isSubtitle(_ u: URL) -> Bool { Self.subtitleExtensions.contains(u.pathExtension.lowercased()) }
-        let audio = urls.filter { !isSubtitle($0) }
-        let subtitles = urls.filter { isSubtitle($0) }
-        for url in audio { model.loadAudio(from: url) }
-        if subtitles.isEmpty, let last = audio.last { model.loadMatchingSubtitle(for: last) }
-        for url in subtitles { model.loadSubtitle(from: url) }
+        guard let url = urls.first else { return }
+        if isSubtitle(url) {
+            model.loadSubtitle(from: url)
+        } else {
+            model.loadAudio(from: url)
+            model.loadMatchingSubtitle(for: url)
+        }
     }
 
     // MARK: Subviews
