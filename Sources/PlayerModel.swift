@@ -98,6 +98,54 @@ final class PlayerModel {
     init() {
         Self.removeOldDebugLogs()
         setupRemoteCommands()
+        observeAudioSystem()
+    }
+
+    // MARK: Audio engine self-recovery
+
+    /// The system stops the engine after long backgrounding, interruptions and route changes: restart it. A stale "playing" flag would otherwise make play pause.
+    private func observeAudioSystem() {
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            Task { @MainActor in
+                guard let self else { return }
+                switch raw.flatMap(AVAudioSession.InterruptionType.init(rawValue:)) {
+                case .began:
+                    if !self.isRecording, self.hasAudio {
+                        self.deck.setPlaying(false)
+                        self.isPlaying = false
+                        self.updateNowPlaying()
+                    }
+                case .ended:
+                    self.ensureAudioRunning()
+                default: break
+                }
+            }
+        }
+        nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.ensureAudioRunning() }
+        }
+        nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.routedDirect = nil
+                self?.ensureAudioRunning()
+                self?.applyRoute()
+            }
+        }
+        nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.ensureAudioRunning() }
+        }
+    }
+
+    private func ensureAudioRunning() {
+        guard hasAudio, !isRecording, !engine.isRunning else { return }
+        do {
+            try configureSession()
+            try ensureEngineRunning()
+        } catch {
+            errorMessage = "Couldn't restart audio: \(error.localizedDescription)"
+        }
     }
 
     private static func removeOldDebugLogs() {
@@ -516,6 +564,8 @@ final class PlayerModel {
 
     func togglePlay() {
         guard hasAudio, !isRecording else { return }
+        ensureAudioRunning()
+        guard engine.isRunning else { return }
         let playing = deck.snapshot().playing
         deck.setPlaying(!playing)
         isPlaying = !playing
@@ -785,6 +835,7 @@ final class PlayerModel {
             liveDeck.beginScratch(velocity: initialVelocity * liveDeck.sampleRate)
             return
         }
+        ensureAudioRunning()
         applyRoute()
         deck.beginScratch(velocity: initialVelocity * deck.sampleRate)
         timePitch.rate = 1.0
@@ -865,6 +916,10 @@ final class PlayerModel {
         }
         guard hasAudio else { return }
         let s = deck.snapshot()
+        if s.playing && !engine.isRunning {
+            ensureAudioRunning()
+            if !engine.isRunning { deck.setPlaying(false) }
+        }
         if !isScrubbing {
             currentTime = s.pos / deck.sampleRate
             if s.wraps != lastWraps {
