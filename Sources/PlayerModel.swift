@@ -35,6 +35,7 @@ final class PlayerModel {
     @ObservationIgnored private var loopA: TimeInterval?
     @ObservationIgnored private var loopB: TimeInterval?
     @ObservationIgnored private var lastWraps: UInt64 = 0
+    @ObservationIgnored private var lastScrubSpeed = 0.0
     @ObservationIgnored private var seekAtLimit = false
     @ObservationIgnored private var fastSeekPressTime: CFTimeInterval = 0
     @ObservationIgnored private var fastSeekPressPos: TimeInterval = 0
@@ -52,7 +53,21 @@ final class PlayerModel {
         (source == .original && !isRecording) ? (loopA ?? 0) : 0
     }
     var upperBound: TimeInterval {
-        (source == .original && !isRecording) ? (loopB ?? duration) : duration
+        guard source == .original && !isRecording else { return duration }
+        if let b = loopB { return b }
+        if let a = loopA { return min(duration, a + Self.maxLoopSeconds) }
+        return duration
+    }
+
+    /// Max A-B loop length (s): reaching A + this sets B automatically.
+    static let maxLoopSeconds = 55.0
+    /// Ring-buffer window (s): 40 s ahead of the playhead, 20 s behind, with no loop.
+    static let windowSeconds = 60.0
+    static let windowBehind = 20.0
+    /// Audio up to this length loads whole; longer uses the ring buffer. Override with UserDefaults `inMemoryLimitSeconds`.
+    static var inMemoryLimitSeconds: Double {
+        let v = UserDefaults.standard.double(forKey: "inMemoryLimitSeconds")
+        return v > 0 ? v : 300
     }
 
     enum Source { case original, recording }
@@ -199,14 +214,22 @@ final class PlayerModel {
             }
 
             let file = try AVAudioFile(forReading: dest)
-            guard let buf = AVAudioPCMBuffer(
-                pcmFormat: file.processingFormat,
-                frameCapacity: AVAudioFrameCount(file.length)
-            ) else {
-                errorMessage = "Couldn't allocate the audio buffer"
-                return
+            let seconds = Double(file.length) / file.processingFormat.sampleRate
+            var buf: AVAudioPCMBuffer?
+            var streaming: AudioWindow?
+            if seconds <= Self.inMemoryLimitSeconds {
+                guard let b = AVAudioPCMBuffer(
+                    pcmFormat: file.processingFormat,
+                    frameCapacity: AVAudioFrameCount(file.length)
+                ) else {
+                    errorMessage = "Couldn't allocate the audio buffer"
+                    return
+                }
+                try file.read(into: b)
+                buf = b
+            } else {
+                streaming = try AudioWindow(url: dest, windowSeconds: Self.windowSeconds)
             }
-            try file.read(into: buf)
 
             try configureSession()
 
@@ -215,7 +238,7 @@ final class PlayerModel {
             if let old = originalNode { engine.detach(old) }
             source = .original
 
-            originalDeck.load(buf)
+            if let buf { originalDeck.load(buf) } else if let streaming { originalDeck.loadStreaming(streaming) }
             originalNode = makeNode(for: originalDeck)
             if !graphReady {
                 engine.attach(timePitch)
@@ -454,7 +477,7 @@ final class PlayerModel {
 
     private func setSentenceLoop(_ cue: Cue) {
         loopA = cue.start
-        loopB = min(max(cue.end, cue.start + 0.3), duration)
+        loopB = min(max(cue.end, cue.start + 0.3), duration, cue.start + Self.maxLoopSeconds)
         abState = .ab
         loopCueID = cue.id
         applyLoop()
@@ -499,8 +522,8 @@ final class PlayerModel {
         if let raw = s.subtitle { applySubtitle(raw, ext: s.subtitleExt ?? "srt") }
         if let a = s.loopA {
             loopA = a
-            loopB = s.loopB
-            abState = s.loopB != nil ? .ab : .a
+            loopB = s.loopB.map { min($0, a + Self.maxLoopSeconds) }
+            abState = loopB != nil ? .ab : .a
             if let b = s.loopB {
                 loopCueID = cues.first(where: { abs($0.start - a) < 0.01 && abs(min($0.end, duration) - b) < 0.35 })?.id
             }
@@ -541,8 +564,18 @@ final class PlayerModel {
 
     private func applyLoop() {
         let sr = originalDeck.sampleRate
-        originalDeck.setLimits(lo: (loopA ?? 0) * sr, hi: loopB.map { $0 * sr } ?? .infinity)
-        originalDeck.setLoop(a: loopA.map { $0 * sr }, b: loopB.map { $0 * sr })
+        // A set, B not yet: arm a provisional loop at A + cap; reaching it becomes B
+        let armedB: Double? = loopB ?? loopA.flatMap { $0 + Self.maxLoopSeconds < duration ? $0 + Self.maxLoopSeconds : nil }
+        originalDeck.setLimits(lo: (loopA ?? 0) * sr, hi: armedB.map { $0 * sr } ?? .infinity)
+        originalDeck.setLoop(a: loopA.map { $0 * sr }, b: armedB.map { $0 * sr })
+    }
+
+    private func engageAutoB() {
+        guard abState == .a, let a = loopA else { return }
+        loopB = min(a + Self.maxLoopSeconds, duration)
+        abState = .ab
+        applyLoop()
+        haptic.impactOccurred()
     }
 
     func hitLimit() {
@@ -849,6 +882,7 @@ final class PlayerModel {
         advancePlatter()
         // Pinned at a limit while still pushed outward: zero the velocity so audio doesn't extrapolate past it
         let v = ((t >= hi && velocity > 0) || (t <= lo && velocity < 0)) ? 0 : velocity
+        lastScrubSpeed = v
         if isRecording {
             recordHead = t
             liveDeck.setScratch(frames: t * liveDeck.sampleRate, velocity: v * liveDeck.sampleRate)
@@ -869,6 +903,8 @@ final class PlayerModel {
             return
         }
         deck.endScratch()
+        lastScrubSpeed = 0
+        deck.window?.prepareSync(around: Int(deck.snapshot().pos))
         timePitch.rate = rate
         applyRoute()
         currentTime = deck.snapshot().pos / deck.sampleRate     // Playback lags the finger slightly: that small rebound doesn't drive the platter
@@ -877,6 +913,26 @@ final class PlayerModel {
     }
 
     // MARK: Timer (syncs the audio thread's position to the UI)
+
+    /// Tell the ring buffer what to hold: around the playhead; from A while only A is set; pinned over [A, B] while looping.
+    private func updateWindow() {
+        guard let w = originalDeck.window else { return }
+        // Fast drags (> 8x) are muted: don't move the window; endScrub reloads on release
+        if isScrubbing && abs(lastScrubSpeed) > 8 { return }
+        let sr = w.sampleRate, cap = w.capacity, total = w.totalFrames
+        let pos = Int(originalDeck.snapshot().pos)
+        var lo: Int
+        if let a = loopA, let b = loopB, Int((b - a) * sr) <= cap {
+            let pad = (cap - Int((b - a) * sr)) / 2
+            lo = Int(a * sr) - pad
+        } else if let a = loopA {
+            lo = Int(a * sr)
+        } else {
+            lo = pos - Int(Self.windowBehind * sr)
+        }
+        lo = max(0, min(lo, total - cap))
+        w.setDesired(lo: lo, hi: lo + cap, focus: pos, hysteresis: Int(sr))
+    }
 
     /// Timer in .common mode: scrolling the subtitle list switches the run loop to tracking mode and would freeze a default-mode timer (and the platter).
     private static func commonModeTimer(interval: TimeInterval, _ fire: @escaping () -> Void) -> Timer {
@@ -925,10 +981,15 @@ final class PlayerModel {
             if s.wraps != lastWraps {
                 lastWraps = s.wraps
                 rebasePlatter()
+                if abState == .a { engageAutoB() }
             } else {
                 advancePlatter()
             }
         }
+        if abState == .a, let a = loopA, currentTime >= a + Self.maxLoopSeconds - 0.02 {
+            engageAutoB()
+        }
+        updateWindow()
         if isPlaying != s.playing {
             isPlaying = s.playing
             updateNowPlaying()

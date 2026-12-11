@@ -27,6 +27,7 @@ final class Deck: @unchecked Sendable {
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private var buffer: AVAudioPCMBuffer?
+    private(set) var window: AudioWindow?
     private var left: UnsafePointer<Float>?
     private var right: UnsafePointer<Float>?
     private(set) var length = 0
@@ -35,6 +36,7 @@ final class Deck: @unchecked Sendable {
     // MARK: Main-thread interface
 
     func load(_ buf: AVAudioPCMBuffer) {
+        window = nil
         buffer = buf
         sampleRate = buf.format.sampleRate
         length = Int(buf.frameLength)
@@ -45,14 +47,26 @@ final class Deck: @unchecked Sendable {
         lock.withLock { $0 = State() }
     }
 
+    func loadStreaming(_ w: AudioWindow) {
+        buffer = nil
+        left = nil
+        right = nil
+        window = w
+        sampleRate = w.sampleRate
+        length = w.totalFrames
+        lock.withLock { $0 = State() }
+    }
+
     /// Length only grows and never exceeds capacity, so the audio thread can't read out of bounds.
     func setLiveLength(_ n: Int) {
+        guard window == nil else { return }
         length = min(max(n, 0), Int(buffer?.frameLength ?? 0))
     }
 
     /// Free the buffer (detach the source node first).
     func unload() {
         length = 0
+        window = nil
         left = nil
         right = nil
         buffer = nil
@@ -82,6 +96,8 @@ final class Deck: @unchecked Sendable {
 
     func setPlaying(_ p: Bool) {
         let last = Double(max(length - 1, 0))
+        // Replaying from the end restarts at 0: prefetch the start so it isn't silent
+        if p, window != nil, lock.withLock({ $0.pos >= last }) { window?.prepareSync(around: 0) }
         lock.withLock { st in
             st.playing = p
             if p {
@@ -93,6 +109,7 @@ final class Deck: @unchecked Sendable {
 
     func seek(frames: Double) {
         let f = min(max(frames, 0), Double(max(length - 1, 0)))
+        window?.prepareSync(around: Int(f))
         lock.withLock { st in
             st.pos = f
             st.target = f
@@ -140,11 +157,16 @@ final class Deck: @unchecked Sendable {
               let outL = abl[0].mData?.assumingMemoryBound(to: Float.self),
               let outR = abl[1].mData?.assumingMemoryBound(to: Float.self) else { return }
 
-        guard let l = left, let r = right, length > 1 else {
+        let win = window
+        guard (left != nil && right != nil) || win != nil, length > 1 else {
             outL.update(repeating: 0, count: frameCount)
             outR.update(repeating: 0, count: frameCount)
             return
         }
+        let l = left, r = right
+        let ringL = win?.left, ringR = win?.right
+        let cap = win?.capacity ?? 1
+        let (ws, we) = win?.range() ?? (0, 0)
 
         var s = lock.withLock { $0 }
         let startEpoch = s.epoch
@@ -158,11 +180,21 @@ final class Deck: @unchecked Sendable {
         var sqL: Float = 0, sqR: Float = 0
         if s.serial != s.seen { s.since = 0; s.seen = s.serial }
 
+        @inline(__always) func at(_ i: Int) -> (Float, Float) {
+            if let rl = ringL, let rr = ringR {
+                if i < ws || i >= we { return (0, 0) }
+                let k = i % cap
+                return (rl[k], rr[k])
+            }
+            return (l![i], r![i])
+        }
+
         @inline(__always) func read(_ p: Double) -> (Float, Float) {
             let idx = Int(p)
             let nx = min(idx + 1, n - 1)
             let f = Float(p - Double(idx))
-            return (l[idx] + (l[nx] - l[idx]) * f, r[idx] + (r[nx] - r[idx]) * f)
+            let a = at(idx), b = at(nx)
+            return (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)
         }
 
         for i in 0..<frameCount {
