@@ -61,9 +61,9 @@ final class PlayerModel {
 
     /// Max A-B loop length (s): reaching A + this sets B automatically.
     static let maxLoopSeconds = 55.0
-    /// Ring-buffer window (s): 40 s ahead of the playhead, 20 s behind, with no loop.
+    /// Ring-buffer window (s): 30 s on each side of the playhead with no loop; must exceed the loop cap to leave room for interpolation.
     static let windowSeconds = 60.0
-    static let windowBehind = 20.0
+    static let windowBehind = 30.0
     /// Audio up to this length loads whole; longer uses the ring buffer. Override with UserDefaults `inMemoryLimitSeconds`.
     static var inMemoryLimitSeconds: Double {
         let v = UserDefaults.standard.double(forKey: "inMemoryLimitSeconds")
