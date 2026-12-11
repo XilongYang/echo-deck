@@ -30,3 +30,7 @@ xcodegen && open EchoDeck.xcodeproj
 ```
 
 Pick your Team under Signing & Capabilities and run on a device. Use a Release build for a good scratch feel.
+
+## License
+
+[MIT](LICENSE)
